@@ -1,284 +1,182 @@
 name: Build APK
 
 on:
-workflow_dispatch:
-inputs:
-trust_first_download:
-description: "Trust first libbox download"
-type: boolean
-default: false
-abis:
-description: "ABIs to package"
-default: arm64-v8a
-libbox_url:
-description: "Optional libbox.aar URL"
-default: ""
-
-push:
-branches:
-- main
+  workflow_dispatch:
+    inputs:
+      abis:
+        description: "ABIs to package"
+        default: arm64-v8a
+      libbox_url:
+        description: "Optional libbox.aar URL"
+        default: ""
+  push:
+    branches: [main]
 
 permissions:
-contents: read
+  contents: read
 
 concurrency:
-group: build-${{ github.ref }}
-cancel-in-progress: true
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-build:
-runs-on: ubuntu-latest
-timeout-minutes: 45
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ABIS: ${{ inputs.abis || 'arm64-v8a' }}
+      LIBBOX_URL: ${{ inputs.libbox_url }}
+    steps:
+      - uses: actions/checkout@v4
 
-env:
-  ABIS: ${{ inputs.abis || 'arm64-v8a' }}
-  TRUST_FIRST_DOWNLOAD: ${{ inputs.trust_first_download && 'true' || 'false' }}
-  LIBBOX_URL: ${{ inputs.libbox_url }}
-
-steps:
-  - name: Checkout repository
-    uses: actions/checkout@v4
-
-  - name: Select and extract latest Falcon project
-    shell: bash
-    run: |
-      set -euo pipefail
-
-      python3 - <<'PY'
-      import re
-      import zipfile
-      import tempfile
-      import shutil
-      from pathlib import Path
-
-      candidates = []
-
-      for archive in Path(".").glob("*.zip"):
-          try:
-              with zipfile.ZipFile(archive) as z:
-                  names = set(z.namelist())
-
-                  for settings in names:
-                      if not settings.endswith("settings.gradle.kts"):
-                          continue
-
-                      root = settings.rsplit("/", 1)[0] if "/" in settings else ""
-                      prefix = root + "/" if root else ""
-
-                      required = [
-                          prefix + "app/build.gradle.kts",
-                          prefix + "tools/fetch_libbox.sh",
-                          prefix + "app/src/main/assets/index.html"
-                      ]
-
-                      if not all(item in names for item in required):
-                          continue
-
-                      gradle = z.read(
-                          prefix + "app/build.gradle.kts"
-                      ).decode("utf-8", "replace")
-
-                      match = re.search(
-                          r"versionCode\s*=\s*(\d+)",
-                          gradle
-                      )
-
-                      if not match:
-                          continue
-
-                      version = int(match.group(1))
-                      candidates.append(
-                          (version, archive, prefix)
-                      )
-
-          except (zipfile.BadZipFile, OSError):
-              continue
-
-      if not candidates:
-          raise SystemExit(
-              "ERROR: No valid Falcon project ZIP found"
-          )
-
-      version, archive, prefix = max(
-          candidates,
-          key=lambda item: item[0]
-      )
-
-      print(f"Selected archive: {archive}")
-      print(f"versionCode: {version}")
-      print(f"Project root: {prefix or '.'}")
-
-      with zipfile.ZipFile(archive) as z:
-          with tempfile.TemporaryDirectory() as temp:
-              z.extractall(temp)
-              source = Path(temp) / prefix
-
+      - name: Select newest valid Falcon project archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import re, zipfile, tempfile, shutil
+          from pathlib import Path
+          candidates = []
+          for archive in sorted(Path('.').glob('*.zip')):
+              try:
+                  with zipfile.ZipFile(archive) as z:
+                      names = set(z.namelist())
+                      for settings in (n for n in names if n.endswith('settings.gradle.kts')):
+                          root = settings.rsplit('/', 1)[0] if '/' in settings else ''
+                          prefix = root + '/' if root else ''
+                          required = [prefix+'app/build.gradle.kts', prefix+'tools/fetch_libbox.sh', prefix+'app/src/main/assets/index.html']
+                          if not all(x in names for x in required):
+                              continue
+                          gradle = z.read(prefix+'app/build.gradle.kts').decode('utf-8', 'replace')
+                          m = re.search(r'versionCode\s*=\s*(\d+)', gradle)
+                          if not m:
+                              continue
+                          candidates.append((int(m.group(1)), archive, prefix))
+              except (zipfile.BadZipFile, OSError):
+                  continue
+          if not candidates:
+              raise SystemExit('No valid Falcon project ZIP found at repository root')
+          version, archive, prefix = max(candidates, key=lambda x: (x[0], x[1].name))
+          print(f'Selected {archive} (versionCode={version}, root={prefix or "."})')
+          with zipfile.ZipFile(archive) as z, tempfile.TemporaryDirectory() as tmp:
+              z.extractall(tmp)
+              source = Path(tmp) / prefix
               for item in source.iterdir():
-                  target = Path(".") / item.name
-
+                  target = Path('.') / item.name
                   if target.exists():
-                      if target.is_dir():
-                          shutil.rmtree(target)
-                      else:
-                          target.unlink()
+                      if target.is_dir(): shutil.rmtree(target)
+                      else: target.unlink()
+                  if item.is_dir(): shutil.copytree(item, target)
+                  else: shutil.copy2(item, target)
+          PYCODE
+          test -f settings.gradle.kts
+          test -f app/build.gradle.kts
+          test -f tools/fetch_libbox.sh
+          # The selected archive's versionCode was parsed and validated above.
+          # Do not pin this check to an older versionCode.
+          grep -Eq 'versionCode[[:space:]]*=[[:space:]]*[0-9]+' app/build.gradle.kts
 
-                  if item.is_dir():
-                      shutil.copytree(item, target)
-                  else:
-                      shutil.copy2(item, target)
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
 
-      required_files = [
-          Path("settings.gradle.kts"),
-          Path("app/build.gradle.kts"),
-          Path("tools/fetch_libbox.sh"),
-          Path("app/src/main/assets/index.html")
-      ]
+      - name: Test and build Pantegnos WASM
+        working-directory: third_party/Pantegnos
+        run: |
+          set -euo pipefail
+          go test ./internal/modules/...
+          mkdir -p ../../app/src/main/assets
+          GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../app/src/main/assets/pantegnos.wasm ./cmd/wasm
+          cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" ../../app/src/main/assets/wasm_exec.js
+          test -s ../../app/src/main/assets/pantegnos.wasm
+          test -s ../../app/src/main/assets/wasm_exec.js
 
-      for item in required_files:
-          if not item.exists():
-              raise SystemExit(
-                  f"ERROR: Required project file missing: {item}"
-              )
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
 
-      print("Falcon project extracted successfully.")
-      PY
+      - uses: android-actions/setup-android@v4
 
-  - name: Verify project version
-    shell: bash
-    run: |
-      set -euo pipefail
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
 
-      grep -n "versionCode" app/build.gradle.kts
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
 
-      test -f settings.gradle.kts
-      test -d app
-      test -f tools/fetch_libbox.sh
+      - name: Fetch Libbox
+        run: bash tools/fetch_libbox.sh "$LIBBOX_URL"
 
-  - name: Set up Go
-    uses: actions/setup-go@v5
-    with:
-      go-version: '1.26.3'
-      check-latest: true
+      - name: Upload Libbox API report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libbox-api
+          path: build-reports/
+          if-no-files-found: ignore
 
-  - name: Build Pantegnos WASM
-    working-directory: third_party/Pantegnos
-    run: |
-      set -euo pipefail
+      - name: JVM unit tests
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace -PfalconAbis="$ABIS"
 
-      go test ./internal/modules/...
+      - name: Android lint
+        run: gradle :app:lintDebug --no-daemon --stacktrace -PfalconAbis="$ABIS"
 
-      mkdir -p ../../app/src/main/assets
+      - name: Build and verify APK
+        run: gradle :app:verifyDebugApkContents --no-daemon --stacktrace -PfalconAbis="$ABIS"
 
-      GOOS=js GOARCH=wasm CGO_ENABLED=0 \
-        go build -trimpath \
-        -ldflags="-s -w" \
-        -o ../../app/src/main/assets/pantegnos.wasm \
-        ./cmd/wasm
+      - name: Compute APK checksum
+        run: |
+          cd app/build/outputs/apk/debug
+          sha256sum *.apk | tee SHA256SUMS.txt
 
-      cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" \
-        ../../app/src/main/assets/wasm_exec.js
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: falcon-debug-apk-v0.31.22
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/debug/SHA256SUMS.txt
+          if-no-files-found: error
 
-      test -s ../../app/src/main/assets/pantegnos.wasm
-      test -s ../../app/src/main/assets/wasm_exec.js
-
-  - name: Set up Java
-    uses: actions/setup-java@v4
-    with:
-      distribution: temurin
-      java-version: '17'
-
-  - name: Set up Android SDK
-    uses: android-actions/setup-android@v4
-
-  - name: Install Android SDK packages
-    run: |
-      sdkmanager \
-        'platforms;android-35' \
-        'build-tools;35.0.0'
-
-  - name: Set up Gradle
-    uses: gradle/actions/setup-gradle@v4
-    with:
-      gradle-version: 8.10.2
-
-  - name: Fetch Libbox
-    shell: bash
-    run: |
-      set -euo pipefail
-      bash tools/fetch_libbox.sh "$LIBBOX_URL"
-
-  - name: Upload Libbox API report
-    if: always()
-    uses: actions/upload-artifact@v4
-    with:
-      name: libbox-api
-      path: build-reports/
-      if-no-files-found: ignore
-
-  - name: Build APK
-    shell: bash
-    run: |
-      set -euo pipefail
-
-      gradle :app:verifyDebugApkContents \
-        --no-daemon \
-        --stacktrace \
-        -PfalconAbis="$ABIS"
-
-  - name: Compute APK checksum
-    shell: bash
-    run: |
-      set -euo pipefail
-
-      cd app/build/outputs/apk/debug
-
-      sha256sum *.apk | tee SHA256SUMS.txt
-
-  - name: Upload APK
-    uses: actions/upload-artifact@v4
-    with:
-      name: falcon-debug-apk
-      path: |
-        app/build/outputs/apk/debug/*.apk
-        app/build/outputs/apk/debug/SHA256SUMS.txt
-      if-no-files-found: error
-
-  - name: Unit tests
-    if: always()
-    continue-on-error: true
-    run: |
-      gradle :app:testDebugUnitTest \
-        --no-daemon \
-        --stacktrace \
-        -PfalconAbis="$ABIS"
-
-  - name: Android lint
-    if: always()
-    continue-on-error: true
-    run: |
-      gradle :app:lintDebug \
-        --no-daemon \
-        --stacktrace \
-        -PfalconAbis="$ABIS"
-
-ui-test:
-runs-on: ubuntu-latest
-timeout-minutes: 15
-continue-on-error: true
-
-steps:
-  - name: Checkout repository
-    uses: actions/checkout@v4
-
-  - name: Set up Python
-    uses: actions/setup-python@v5
-    with:
-      python-version: '3.12'
-
-  - name: Install Playwright
-    run: |
-      pip install playwright
-      playwright install --with-deps chromium
-
-  - name: Run UI tests
-    run: python3 tools/ui_test.py
+  ui-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select newest valid Falcon project archive
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import re, zipfile, tempfile, shutil
+          from pathlib import Path
+          candidates=[]
+          for archive in sorted(Path('.').glob('*.zip')):
+              try:
+                  with zipfile.ZipFile(archive) as z:
+                      names=set(z.namelist())
+                      for settings in (n for n in names if n.endswith('settings.gradle.kts')):
+                          root=settings.rsplit('/',1)[0] if '/' in settings else ''
+                          p=root+'/' if root else ''
+                          if p+'app/build.gradle.kts' not in names or p+'tools/ui_test.py' not in names: continue
+                          gradle=z.read(p+'app/build.gradle.kts').decode('utf-8','replace')
+                          m=re.search(r'versionCode\s*=\s*(\d+)',gradle)
+                          if m:candidates.append((int(m.group(1)),archive,p))
+              except (zipfile.BadZipFile,OSError):pass
+          if not candidates:raise SystemExit('No valid Falcon project archive')
+          _,archive,p=max(candidates,key=lambda x:(x[0],x[1].name))
+          with zipfile.ZipFile(archive) as z,tempfile.TemporaryDirectory() as tmp:
+              z.extractall(tmp); src=Path(tmp)/p
+              shutil.copytree(src,Path('falcon-project'),dirs_exist_ok=True)
+          PYCODE
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Playwright
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+      - name: Run UI tests
+        working-directory: falcon-project
+        run: python3 tools/ui_test.py
