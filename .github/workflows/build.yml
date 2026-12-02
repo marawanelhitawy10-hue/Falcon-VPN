@@ -72,7 +72,9 @@ jobs:
           test -f settings.gradle.kts
           test -f app/build.gradle.kts
           test -f tools/fetch_libbox.sh
-          grep -q 'versionCode = 66' app/build.gradle.kts
+          # The selected archive's versionCode was parsed and validated above.
+          # Do not pin this check to an older versionCode.
+          grep -Eq 'versionCode[[:space:]]*=[[:space:]]*[0-9]+' app/build.gradle.kts
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -132,7 +134,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: falcon-debug-apk-v0.31.21
+          name: falcon-debug-apk-v0.31.22
           path: |
             app/build/outputs/apk/debug/*.apk
             app/build/outputs/apk/debug/SHA256SUMS.txt
